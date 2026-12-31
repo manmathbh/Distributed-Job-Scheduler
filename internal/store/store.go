@@ -95,6 +95,9 @@ type JobStore interface {
 	// (e.g. scheduled) with a new available_at and error message, guarded by the
 	// claim token so a stale worker cannot modify a job it no longer owns.
 	RetryAttempt(ctx context.Context, id, claimToken string, to models.JobStatus, availableAt time.Time, errMsg string) (*models.Job, error)
+	// RenewLease extends the lease of a claimed or running job. It returns
+	// ErrConflict if claimToken no longer owns the job.
+	RenewLease(ctx context.Context, id, claimToken string, lease time.Duration) error
 	// RecoverExpiredLeases returns claimed/running jobs whose lease expired back
 	// to a retryable state (or dead-letters them).
 	RecoverExpiredLeases(ctx context.Context, now time.Time) (int, error)

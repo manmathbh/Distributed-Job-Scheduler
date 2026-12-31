@@ -401,6 +401,18 @@ func (s *MemoryStore) StartJob(_ context.Context, id, claimToken string) (*model
 	return cloneJob(j), nil
 }
 
+func (s *MemoryStore) RenewLease(_ context.Context, id, claimToken string, lease time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, ok := s.jobs[id]
+	if !ok || j.ClaimToken == nil || *j.ClaimToken != claimToken ||
+		(j.Status != models.JobStatusClaimed && j.Status != models.JobStatusRunning) {
+		return ErrConflict
+	}
+	j.LeaseExpiresAt = timePtr(time.Now().Add(lease))
+	return nil
+}
+
 func (s *MemoryStore) RecoverExpiredLeases(_ context.Context, now time.Time) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

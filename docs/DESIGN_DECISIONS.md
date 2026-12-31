@@ -2,7 +2,7 @@
 
 ## Why PostgreSQL
 
-The assignment requires a relational, authoritative data model (users, organizations, projects,
+The scheduler needs a relational, authoritative data model (users, organizations, projects,
 queues, jobs, executions, workers, heartbeats, logs, schedules, retry policies, dead letters).
 PostgreSQL provides:
 
@@ -45,7 +45,11 @@ exactly once.
 
 ## Concurrency model
 
-- Claims are lease-based: `lease_expires_at` bounds how long a worker may hold a job.
+- Claims are lease-based: `lease_expires_at` bounds how long a job stays with a worker that has
+  gone silent.
+- While a job runs, its worker renews the lease every third of `LEASE_DURATION`, so a job can run
+  for longer than one lease. If a renewal finds the claim token has changed, the worker cancels the
+  handler's context and discards the result.
 - A `claim_token` (random UUID) is set on claim; completion/failure must present the matching token,
   so a worker whose lease expired cannot clobber a job re-claimed by another worker.
 - Queue concurrency limits are enforced inside the claim transaction.
@@ -100,7 +104,7 @@ execution is *not* claimed. Recovery paths:
 ## Trade-offs
 
 - The legacy `/jobs` in-memory queue is retained rather than deleted, yielding two job paths. This
-  preserves the existing SDK, examples, and 159 pre-existing tests. The `/api/v1` PostgreSQL path is
+  preserves the existing SDK, examples, and their tests. The `/api/v1` PostgreSQL path is
   the authoritative system; the legacy path is explicitly a compatibility layer.
 - `MemoryStore` exists for unit tests and offline dev (`STORE_MODE=memory`). It is not a "fake"
   persistence layer — PostgreSQL is the real path; the memory implementation is the test double that

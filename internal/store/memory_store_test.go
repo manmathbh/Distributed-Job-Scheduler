@@ -314,3 +314,34 @@ func TestMemoryStore_RetryAttempt_Success(t *testing.T) {
 	assert.Nil(t, retried.ClaimToken)
 	assert.Nil(t, retried.WorkerID)
 }
+
+func TestMemoryStore_RenewLease(t *testing.T) {
+	s := NewMemoryStore()
+	newMemProject(t, s, "proj", "owner")
+	newMemQueue(t, s, "q", "proj", 10)
+	newMemJob(t, s, "job-1", "proj", "q")
+	testRenewLease(t, s, "q")
+}
+
+// testRenewLease checks the RenewLease contract for any Store with one queued job.
+func testRenewLease(t *testing.T, s Store, queueID string) {
+	t.Helper()
+	ctx := context.Background()
+	job, err := s.ClaimJob(ctx, queueID, "worker", "token-A", time.Second)
+	require.NoError(t, err)
+
+	require.ErrorIs(t, s.RenewLease(ctx, job.ID, "token-B", time.Hour), ErrConflict)
+	require.ErrorIs(t, s.RenewLease(ctx, "missing", "token-A", time.Hour), ErrConflict)
+	require.NoError(t, s.RenewLease(ctx, job.ID, "token-A", time.Hour))
+	got, err := s.GetJob(ctx, job.ID)
+	require.NoError(t, err)
+	assert.WithinDuration(t, time.Now().Add(time.Hour), *got.LeaseExpiresAt, time.Minute)
+
+	// Still renewable while running, but not once finished.
+	_, err = s.StartJob(ctx, job.ID, "token-A")
+	require.NoError(t, err)
+	require.NoError(t, s.RenewLease(ctx, job.ID, "token-A", time.Hour))
+	_, err = s.TransitionJob(ctx, job.ID, models.JobStatusRunning, models.JobStatusCompleted, "token-A")
+	require.NoError(t, err)
+	require.ErrorIs(t, s.RenewLease(ctx, job.ID, "token-A", time.Hour), ErrConflict)
+}
