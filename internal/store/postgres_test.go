@@ -206,3 +206,23 @@ func TestPostgres_LifecycleAndPagination(t *testing.T) {
 	}
 	assert.Equal(t, 12, len(seen))
 }
+
+func TestPostgres_RenewLease(t *testing.T) {
+	s := postgresStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	projID := fmt.Sprintf("proj-%d", now.UnixNano())
+	queueID := fmt.Sprintf("q-%d", now.UnixNano())
+	orgID := mustCreateOrg(t, s)
+	require.NoError(t, s.CreateProject(ctx, &models.Project{ID: projID, OrganizationID: orgID, OwnerID: orgID, Name: "p", Slug: projID, CreatedAt: now, UpdatedAt: now}))
+	require.NoError(t, s.CreateQueue(ctx, &models.Queue{ID: queueID, ProjectID: projID, Name: "q", Concurrency: 10, Status: models.QueueStatusActive, CreatedAt: now, UpdatedAt: now}))
+	t.Cleanup(func() { _ = s.DeleteProject(ctx, projID) })
+	require.NoError(t, s.CreateJob(ctx, &models.Job{
+		ID: projID + "-job", ProjectID: projID, QueueID: queueID,
+		Type: models.JobTypeImmediate, Payload: []byte(`{}`), Status: models.JobStatusQueued,
+		AvailableAt: now, MaxAttempts: 3, RetryStrategy: models.RetryStrategyExponential,
+		RetryInitialDelay: time.Second, RetryMaxDelay: time.Minute, RetryMultiplier: 2,
+		CreatedAt: now, UpdatedAt: now,
+	}))
+	testRenewLease(t, s, queueID)
+}

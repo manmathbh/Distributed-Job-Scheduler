@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -222,7 +223,21 @@ func (w *Worker) execute(ctx context.Context, job *models.Job) {
 		return
 	}
 	started := time.Now()
-	result, handleErr := w.cfg.Handler.Handle(ctx, job)
+	jobCtx, stopRenewing := w.keepLease(ctx, job)
+	result, handleErr := w.cfg.Handler.Handle(jobCtx, job)
+	if lost := stopRenewing(); lost {
+		// Another worker may own the job now, so only close this execution record.
+		w.appendLog(ctx, job, "error", fmt.Sprintf("attempt %d stopped: lease lost", job.Attempts))
+		now := time.Now()
+		exec.Status = models.JobStatusFailed
+		exec.CompletedAt = &now
+		exec.DurationMS = now.Sub(started).Milliseconds()
+		exec.Error = "lease lost"
+		if err := w.store.UpdateExecution(ctx, exec); err != nil {
+			w.logger.Printf("worker %s: record lost lease for job %s: %v", w.cfg.ID, job.ID, err)
+		}
+		return
+	}
 
 	if handleErr != nil {
 		w.appendLog(ctx, job, "error", fmt.Sprintf("attempt %d failed: %v", job.Attempts, handleErr))
@@ -235,6 +250,46 @@ func (w *Worker) execute(ctx context.Context, job *models.Job) {
 	w.appendLog(ctx, job, "info", fmt.Sprintf("attempt %d completed in %s", job.Attempts, time.Since(started)))
 	if err := w.service.CompleteJob(ctx, job, exec, result); err != nil {
 		w.logger.Printf("worker %s: complete job %s: %v", w.cfg.ID, job.ID, err)
+	}
+}
+
+// keepLease renews the job's lease until the returned stop function is called,
+// so a job can safely run for longer than one lease. If the lease is lost, the
+// returned context is cancelled to stop the handler, and stop reports true.
+func (w *Worker) keepLease(ctx context.Context, job *models.Job) (context.Context, func() bool) {
+	jobCtx, cancel := context.WithCancel(ctx)
+	if job.ClaimToken == nil {
+		return jobCtx, func() bool { cancel(); return false }
+	}
+	lost := false
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// Three tries per lease leaves room for a failed renewal.
+		ticker := time.NewTicker(max(w.cfg.LeaseDuration/3, time.Millisecond))
+		defer ticker.Stop()
+		for {
+			select {
+			case <-jobCtx.Done():
+				return
+			case <-ticker.C:
+				err := w.store.RenewLease(jobCtx, job.ID, *job.ClaimToken, w.cfg.LeaseDuration)
+				if errors.Is(err, store.ErrConflict) {
+					w.logger.Printf("worker %s: lost lease on job %s", w.cfg.ID, job.ID)
+					lost = true
+					cancel()
+					return
+				}
+				if err != nil && jobCtx.Err() == nil {
+					w.logger.Printf("worker %s: renew lease on job %s: %v", w.cfg.ID, job.ID, err)
+				}
+			}
+		}
+	}()
+	return jobCtx, func() bool {
+		cancel()
+		<-done
+		return lost
 	}
 }
 

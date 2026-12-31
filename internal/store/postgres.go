@@ -601,6 +601,21 @@ func (s *PostgresStore) RetryAttempt(ctx context.Context, id, claimToken string,
 	return j, nil
 }
 
+// RenewLease extends the lease of a job the caller still owns.
+func (s *PostgresStore) RenewLease(ctx context.Context, id, claimToken string, lease time.Duration) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE jobs SET lease_expires_at=$3
+		WHERE id=$1 AND claim_token=$2 AND status IN ('claimed','running')`,
+		id, claimToken, time.Now().Add(lease))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
 // RecoverExpiredLeases requeues (or dead-letters) jobs whose leases expired.
 func (s *PostgresStore) RecoverExpiredLeases(ctx context.Context, now time.Time) (int, error) {
 	tx, err := s.pool.Begin(ctx)

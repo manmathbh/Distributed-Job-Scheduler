@@ -507,8 +507,8 @@ The PostgreSQL database stores the main scheduler state, including:
 A worker does not simply take a job and assume it will finish.
 
 When a worker claims a job, the scheduler gives it a lease. The worker
-sends heartbeats while processing the job. If the worker disappears or
-stops sending heartbeats, the scheduler can detect the stale lease and
+renews that lease while processing the job, so long jobs are not picked up
+twice. If the worker disappears, the lease expires and the scheduler can
 make the job available for recovery.
 
 Job claiming uses PostgreSQL locking so multiple workers can safely
