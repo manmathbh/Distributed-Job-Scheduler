@@ -120,6 +120,7 @@ func main() {
 	}
 
 	// --- In-process worker ---
+	workerDone := make(chan struct{})
 	if cfg.WorkerEnabled {
 		wkr := worker.New(st, svc, reg, worker.Config{
 			ID:                cfg.WorkerID,
@@ -130,11 +131,14 @@ func main() {
 			Logger:            log.Default(),
 		})
 		go func() {
+			defer close(workerDone)
 			if err := wkr.Run(ctx); err != nil && err != context.Canceled {
 				log.Printf("Worker error: %v", err)
 			}
 		}()
 		log.Printf("Worker %s started (concurrency=%d)", wkr.ID(), cfg.WorkerConcurrency)
+	} else {
+		close(workerDone)
 	}
 
 	// --- HTTP server ---
@@ -158,6 +162,7 @@ func main() {
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		log.Printf("Error during shutdown: %v", err)
 	}
+	<-workerDone // let running jobs finish and be recorded
 	log.Println("Server stopped")
 }
 

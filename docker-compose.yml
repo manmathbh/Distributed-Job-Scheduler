@@ -29,6 +29,7 @@ services:
       redis:
         condition: service_healthy
     restart: unless-stopped
+    stop_grace_period: 30s # longer than the worker drain timeout
 
   worker:
     build: .
@@ -44,6 +45,7 @@ services:
       postgres:
         condition: service_healthy
     restart: unless-stopped
+    stop_grace_period: 30s # longer than the worker drain timeout
 
   postgres:
     image: postgres:16-alpine

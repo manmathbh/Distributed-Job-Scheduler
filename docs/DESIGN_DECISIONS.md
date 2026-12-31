@@ -89,6 +89,8 @@ execution is *not* claimed. Recovery paths:
 
 - Worker crash / lease expiry → scheduler requeues the job (or dead-letters it if attempts are
   exhausted).
+- Worker shutdown → it stops claiming and lets running jobs finish for up to 20s. Jobs still
+  running after that are cancelled and recorded as failed, so they are retried if attempts remain.
 - Stale worker → marked `dead`.
 - DB outage → API returns structured errors; the in-process worker pauses until the DB recovers.
 
