@@ -49,6 +49,7 @@ type Config struct {
 	PollInterval      time.Duration
 	LeaseDuration     time.Duration
 	HeartbeatInterval time.Duration
+	DrainTimeout      time.Duration // how long running jobs may finish after shutdown starts
 	Handler           Handler
 	Logger            *log.Logger
 }
@@ -85,6 +86,9 @@ func New(st store.Store, svc *service.Service, m *metrics.Registry, cfg Config) 
 	if cfg.HeartbeatInterval <= 0 {
 		cfg.HeartbeatInterval = 10 * time.Second
 	}
+	if cfg.DrainTimeout <= 0 {
+		cfg.DrainTimeout = 20 * time.Second
+	}
 	if cfg.Handler == nil {
 		cfg.Handler = EchoHandler(cfg.Logger)
 	}
@@ -104,16 +108,24 @@ func New(st store.Store, svc *service.Service, m *metrics.Registry, cfg Config) 
 // ID returns the worker identifier.
 func (w *Worker) ID() string { return w.cfg.ID }
 
-// Run starts the worker and blocks until ctx is cancelled. It registers the
+// recordTimeout bounds how long Run waits for interrupted jobs to be recorded.
+const recordTimeout = 5 * time.Second
+
+// Run starts the worker and blocks until it has shut down. It registers the
 // worker, sends heartbeats, and processes jobs concurrently.
+//
+// When ctx is cancelled the worker stops claiming and lets running jobs finish
+// for up to DrainTimeout. Handlers still running after that are cancelled, and
+// their jobs are recorded as failed so they can be retried.
 func (w *Worker) Run(ctx context.Context) error {
 	if err := w.register(ctx); err != nil {
 		return fmt.Errorf("register worker: %w", err)
 	}
 	w.logger.Printf("worker %s started (concurrency=%d)", w.cfg.ID, w.cfg.Concurrency)
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	// Running jobs, their leases and heartbeats outlive ctx while draining.
+	jobsCtx, stopJobs := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopJobs()
 
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, w.cfg.Concurrency)
@@ -121,7 +133,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	heartbeatDone := make(chan struct{})
 	go func() {
 		defer close(heartbeatDone)
-		w.heartbeatLoop(ctx)
+		w.heartbeatLoop(jobsCtx)
 	}()
 
 	poll := time.NewTicker(w.cfg.PollInterval)
@@ -130,25 +142,35 @@ func (w *Worker) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			// Stop claiming; wait for in-flight jobs (bounded).
+			// Stop claiming; let in-flight jobs finish (bounded).
 			done := make(chan struct{})
 			go func() { wg.Wait(); close(done) }()
 			select {
 			case <-done:
-			case <-time.After(30 * time.Second):
-				w.logger.Printf("worker %s: timed out waiting for in-flight jobs", w.cfg.ID)
+			case <-time.After(w.cfg.DrainTimeout):
+				w.logger.Printf("worker %s: drain timed out, cancelling running jobs", w.cfg.ID)
+				stopJobs()
+				select {
+				case <-done:
+				case <-time.After(recordTimeout):
+					w.logger.Printf("worker %s: some jobs did not stop in time", w.cfg.ID)
+				}
 			}
+			stopJobs()
 			<-heartbeatDone
 			w.logger.Printf("worker %s stopped", w.cfg.ID)
 			return ctx.Err()
 		case <-poll.C:
+			if ctx.Err() != nil {
+				continue // shutting down: do not claim more work
+			}
 			select {
 			case sem <- struct{}{}:
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
 					defer func() { <-sem }()
-					w.processOne(ctx)
+					w.processOne(jobsCtx)
 				}()
 			default:
 				// Concurrency limit reached.
@@ -225,7 +247,10 @@ func (w *Worker) execute(ctx context.Context, job *models.Job) {
 	started := time.Now()
 	jobCtx, stopRenewing := w.keepLease(ctx, job)
 	result, handleErr := w.cfg.Handler.Handle(jobCtx, job)
-	if lost := stopRenewing(); lost {
+	lost := stopRenewing()
+	// Record the outcome even if the job was cancelled by a shutdown.
+	ctx = context.WithoutCancel(ctx)
+	if lost {
 		// Another worker may own the job now, so only close this execution record.
 		w.appendLog(ctx, job, "error", fmt.Sprintf("attempt %d stopped: lease lost", job.Attempts))
 		now := time.Now()
